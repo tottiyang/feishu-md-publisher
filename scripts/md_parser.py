@@ -4,6 +4,7 @@ Markdown 解析器 - 将 Markdown 转换为结构化数据
 import re
 from dataclasses import dataclass
 from typing import List, Optional
+import json
 
 
 @dataclass
@@ -25,6 +26,17 @@ class MarkdownParser:
         'h3': 5,        # 标题 3
         'bullet': 12,   # 无序列表
         'ordered': 13,  # 有序列表
+    }
+    
+    # 支持的 block type 映射到飞书 API（扩展表格）
+    BLOCK_TYPES = {
+        'text': 2,
+        'h1': 3,
+        'h2': 4,
+        'h3': 5,
+        'bullet': 12,
+        'ordered': 13,
+        'table': 31,
     }
     
     def __init__(self):
@@ -78,10 +90,11 @@ class MarkdownParser:
                 i += 1
                 continue
             
-            # 表格行 - 作为文本处理
+            # 表格行 - 解析为表格
             if line.strip().startswith('|'):
-                self.blocks.append(Block(type='text', content=line.strip()))
-                i += 1
+                rows, i = self._parse_table(lines, i)
+                if rows:
+                    self.blocks.append(Block(type='table', content=json.dumps(rows, ensure_ascii=False)))
                 continue
             
             # 普通文本（合并连续行）
@@ -174,6 +187,28 @@ class MarkdownParser:
         
         return i
     
+    def _parse_table(self, lines: List[str], start: int) -> tuple:
+        """解析表格，返回 (rows, next_line_index)"""
+        rows = []
+        i = start
+        
+        while i < len(lines):
+            line = lines[i].strip()
+            if not line.startswith('|') or not line.endswith('|'):
+                break
+            
+            # 跳过分隔行（|---|---|）
+            if re.match(r'^[\|\-\s:]+$', line):
+                i += 1
+                continue
+            
+            # 解析行：| 内容 | 内容 |
+            cells = [c.strip() for c in line.strip('|').split('|')]
+            rows.append(cells)
+            i += 1
+        
+        return rows, i
+    
     def _parse_code_block(self, lines: List[str], start: int) -> int:
         """解析代码块"""
         i = start + 1
@@ -216,7 +251,39 @@ class MarkdownParser:
         for block in blocks:
             feishu_type = self.BLOCK_TYPES.get(block.type, 2)
             
-            if block.type in ('h1', 'h2', 'h3'):
+            if block.type == 'table':
+                try:
+                    rows = json.loads(block.content)
+                except json.JSONDecodeError:
+                    rows = []
+                
+                if rows:
+                    col_count = max(len(r) for r in rows) if rows else 1
+                    row_count = len(rows)
+                    
+                    # 构建 cells 数组
+                    cells = []
+                    for row in rows:
+                        row_cells = []
+                        for cell in row:
+                            row_cells.append([{"text_run": {"content": cell}}])
+                        # 填充不足列
+                        while len(row_cells) < col_count:
+                            row_cells.append([{"text_run": {"content": ""}}])
+                        cells.append(row_cells)
+                    
+                    result.append({
+                        "block_type": 31,
+                        "table": {
+                            "property": {
+                                "column_size": col_count,
+                                "row_size": row_count,
+                                "column_width": [180] * col_count
+                            },
+                            "cells": cells
+                        }
+                    })
+            elif block.type in ('h1', 'h2', 'h3'):
                 result.append({
                     "block_type": feishu_type,
                     f"heading{block.level}": {

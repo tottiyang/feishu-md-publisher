@@ -60,13 +60,11 @@ class FeishuPublisher:
                     
                 code = result.get('code', -1)
                 if code != 0:
-                    # 特定错误处理
                     if code == 403:
                         raise FeishuAPIError(code, "权限不足，请检查 user_token 是否过期")
                     elif code == 400:
                         raise FeishuAPIError(code, f"请求参数错误: {result.get('msg', '')}")
                     elif code == 429:
-                        # 限流，等待后重试
                         if attempt < self.MAX_RETRY - 1:
                             time.sleep(self.RETRY_DELAY * (attempt + 1))
                             continue
@@ -88,14 +86,8 @@ class FeishuPublisher:
         raise FeishuAPIError(-1, "Max retry exceeded")
     
     def create_wiki_node(self, title: str, parent_node_token: Optional[str] = None) -> str:
-        """
-        创建 Wiki 节点（必须使用 User Token）
-        
-        Returns:
-            doc_token: 文档 token
-        """
+        """创建 Wiki 节点"""
         endpoint = f"/wiki/v2/spaces/{self.space_id}/nodes"
-        
         data = {
             "obj_type": "docx",
             "node_type": "origin",
@@ -105,146 +97,256 @@ class FeishuPublisher:
             data["parent_node_token"] = parent_node_token
         
         result = self._request("POST", endpoint, data)
-        
-        # 提取 doc_token
         node = result.get("data", {}).get("node", {})
         doc_token = node.get("obj_token")
-        
         if not doc_token:
             raise FeishuAPIError(-1, "创建文档失败，未返回 doc_token")
-        
         return doc_token
     
     def write_content(self, doc_token: str, content: str, append: bool = False) -> bool:
         """
-        写入内容到文档
-        
-        使用飞书 Open API 直接写入 blocks
+        写入内容到文档（两阶段：先写所有 block，再填充表格单元格）
+        Phase 1: 将 Markdown 内容写入文档（表格创建为空占位）
+        Phase 2: 通过 PATCH 方式填充每个表格单元格内容
         """
-        # 解析 Markdown
         blocks = self.parser.parse(content)
-        
         if not blocks:
             print("警告: 没有可写入的内容")
             return True
         
-        # 分批写入（每批最多 50 个 block）
-        batch_size = 50
-        total = len(blocks)
+        # 分离表格 block，记录其行列数据
+        non_table_blocks = []
+        table_entries = []  # [(rows_data, col_count), ...]
         
-        for i in range(0, total, batch_size):
-            batch = blocks[i:i + batch_size]
-            success = self._write_batch(doc_token, batch, append and i == 0)
-            if not success:
-                return False
+        for b in blocks:
+            if b.type == 'table':
+                try:
+                    rows = json.loads(b.content)
+                    if rows and len(rows) > 0:
+                        col_count = max(len(r) for r in rows)
+                        table_entries.append((rows, col_count))
+                        # 用空表格占位（正确的行列数由 entry 记录）
+                        non_table_blocks.append(('__table_placeholder__', rows, col_count))
+                    else:
+                        non_table_blocks.append(b)
+                except json.JSONDecodeError:
+                    non_table_blocks.append(b)
+            else:
+                non_table_blocks.append(b)
+        
+        # Phase 1: 逐批写入 blocks，记录创建出的表格 block ID
+        batch_size = 50
+        created_table_ids = []
+        table_entry_idx = 0
+        
+        for i in range(0, len(non_table_blocks), batch_size):
+            batch = non_table_blocks[i:i + batch_size]
+            is_first = (i == 0) and not append
             
-            # 避免限流
-            if i + batch_size < total:
+            children, _ = self._build_blocks_with_tables(batch)
+            if not children:
+                continue
+            
+            parent_id = doc_token
+            if is_first:
+                parent_id = doc_token
+            elif append:
+                parent_id = self._get_last_block_id(doc_token) or doc_token
+            else:
+                parent_id = doc_token
+            
+            result = self._request("POST",
+                f"/docx/v1/documents/{doc_token}/blocks/{parent_id}/children",
+                {"children": children})
+            
+            # 收集创建的表格 block ID
+            created = result.get("data", {}).get("children", [])
+            for child in created:
+                if child.get("block_type") == 31:
+                    created_table_ids.append(child.get("block_id"))
+            
+            if i + batch_size < len(non_table_blocks):
                 time.sleep(0.5)
+        
+        # Phase 1b: 收集分割后的小表格 entries
+        split_table_entries = []
+        for b in non_table_blocks:
+            if isinstance(b, tuple) and b[0] == '__table_placeholder__':
+                _, all_rows, col_count = b
+                total = len(all_rows)
+                header = all_rows[0]
+                if total <= self.MAX_TABLE_ROWS:
+                    split_table_entries.append((all_rows, col_count))
+                else:
+                    data_start = 1
+                    while data_start < total:
+                        chunk_end = min(data_start + self.MAX_TABLE_ROWS - 1, total)
+                        chunk = [header] + all_rows[data_start:chunk_end]
+                        split_table_entries.append((chunk, col_count))
+                        data_start = chunk_end
+        
+        # Phase 2: 填充每个表格的单元格
+        if created_table_ids and split_table_entries:
+            print(f"  填充 {len(created_table_ids)} 个表格...")
+            for tbl_id, (rows, col_count) in zip(created_table_ids, split_table_entries):
+                self._fill_table(doc_token, tbl_id, rows, col_count)
+                time.sleep(0.3)
         
         return True
     
-    def _write_batch(self, doc_token: str, blocks: List, is_append: bool) -> bool:
-        """写入一批 blocks"""
-        # 构建请求体 - 使用飞书 docx API
-        endpoint = f"/docx/v1/documents/{doc_token}/blocks"
-        
-        # 获取文档的第一个 block 作为 parent
-        if is_append:
-            # 追加模式：找到文档末尾
-            result = self._request("GET", endpoint)
+    def _get_last_block_id(self, doc_token: str) -> Optional[str]:
+        """获取文档的最后一个 block ID"""
+        try:
+            result = self._request("GET", f"/docx/v1/documents/{doc_token}/blocks")
             items = result.get("data", {}).get("items", [])
             if items:
-                parent_block_id = items[0].get("block_id")
-            else:
-                parent_block_id = doc_token
-        else:
-            parent_block_id = doc_token
-        
-        # 构建 blocks
-        children = self._build_blocks(blocks)
-        
-        data = {
-            "children": children
-        }
-        
-        # 使用 children 端点批量创建
-        children_endpoint = f"/docx/v1/documents/{doc_token}/blocks/{parent_block_id}/children"
-        
-        try:
-            result = self._request("POST", children_endpoint, data)
-            return result.get("code") == 0
-        except FeishuAPIError as e:
-            print(f"写入失败: {e}")
-            return False
+                return items[0].get("block_id")
+        except:
+            pass
+        return None
     
-    def _build_blocks(self, blocks: List) -> List[dict]:
-        """构建飞书 block 格式"""
-        result = []
+    MAX_TABLE_ROWS = 9  # Feishu API 限制：每张表格最多 9 行
+
+    def _build_blocks_with_tables(self, blocks: List) -> tuple:
+        """构建飞书 block 列表,返回 (children_list, table_entries)
+        
+        table_entries: [(rows, col_count), ...] 实际创建的表格数据（分割后）
+        """
+        children = []
+        table_entries = []
         
         for block in blocks:
-            block_type = self.parser.BLOCK_TYPES.get(block.type, 2)
-            
-            if block.type == 'h1':
-                result.append({
+            if isinstance(block, tuple) and block[0] == '__table_placeholder__':
+                _, all_rows, col_count = block
+                total = len(all_rows)
+                header = all_rows[0]
+                
+                if total <= self.MAX_TABLE_ROWS:
+                    # 小表格，直接创建
+                    children.append({
+                        "block_type": 31,
+                        "table": {
+                            "property": {
+                                "column_size": col_count,
+                                "row_size": total
+                            }
+                        }
+                    })
+                    table_entries.append((all_rows, col_count))
+                else:
+                    # 大表格：分割成多个 9 行（含表头）的子表格
+                    data_start = 1
+                    while data_start < total:
+                        chunk_end = min(data_start + self.MAX_TABLE_ROWS - 1, total)
+                        chunk = [header] + all_rows[data_start:chunk_end]
+                        children.append({
+                            "block_type": 31,
+                            "table": {
+                                "property": {
+                                    "column_size": col_count,
+                                    "row_size": len(chunk)
+                                }
+                            }
+                        })
+                        table_entries.append((chunk, col_count))
+                        data_start = chunk_end
+            elif block.type == 'h1':
+                children.append({
                     "block_type": 3,
                     "heading1": {
                         "elements": [{"text_run": {"content": block.content}}]
                     }
                 })
             elif block.type == 'h2':
-                result.append({
+                children.append({
                     "block_type": 4,
                     "heading2": {
                         "elements": [{"text_run": {"content": block.content}}]
                     }
                 })
             elif block.type == 'h3':
-                result.append({
+                children.append({
                     "block_type": 5,
                     "heading3": {
                         "elements": [{"text_run": {"content": block.content}}]
                     }
                 })
             elif block.type == 'bullet':
-                result.append({
+                children.append({
                     "block_type": 12,
                     "bullet": {
                         "elements": [{"text_run": {"content": block.content}}]
                     }
                 })
             elif block.type == 'ordered':
-                result.append({
+                children.append({
                     "block_type": 13,
                     "ordered": {
                         "elements": [{"text_run": {"content": block.content}}]
                     }
                 })
             else:
-                # 普通文本
-                result.append({
+                children.append({
                     "block_type": 2,
                     "text": {
                         "elements": [{"text_run": {"content": block.content}}]
                     }
                 })
         
-        return result
+        return children, table_entries
+    
+    def _fill_table(self, doc_token: str, table_block_id: str, 
+                    rows: List[List[str]], col_count: int) -> bool:
+        """
+        填充表格单元格内容
+        
+        Feishu 表格结构：
+        - table block (type 31)
+          └─ table_cell blocks (type 32), 每个 cell 含 child text block (type 2)
+        填充方式：PATCH 每个 text block 的 update_text_elements
+        """
+        try:
+            # 读取表格结构
+            resp = self._request("GET",
+                f"/docx/v1/documents/{doc_token}/blocks/{table_block_id}/children?page_size=100")
+            cells = resp.get("data", {}).get("items", [])
+            
+            for row_idx, row in enumerate(rows):
+                for col_idx, cell_content in enumerate(row):
+                    cell_index = row_idx * col_count + col_idx
+                    if cell_index >= len(cells):
+                        continue
+                    
+                    cell = cells[cell_index]
+                    cell_children = cell.get("children", [])
+                    if not cell_children:
+                        continue
+                    
+                    text_block_id = cell_children[0]
+                    update_data = {
+                        "update_text_elements": {
+                            "elements": [{
+                                "text_run": {
+                                    "content": cell_content,
+                                    "text_element_style": {}
+                                }
+                            }]
+                        }
+                    }
+                    self._request("PATCH",
+                        f"/docx/v1/documents/{doc_token}/blocks/{text_block_id}",
+                        update_data)
+            
+            return True
+        except Exception as e:
+            print(f"表格填充失败 ({table_block_id}): {e}")
+            return False
     
     def create_doc(self, title: str, content: str,
                    parent_node_token: Optional[str] = None) -> str:
         """
         创建文档并写入内容
-
-        Args:
-            title: 文档标题
-            content: 文档内容
-            parent_node_token: 父节点 token，不传则使用默认目录
-
-        Returns:
-            doc_token: 创建的文档 token
         """
-        # 如果没有指定父节点，使用默认目录
         if parent_node_token is None:
             parent_node_token = get_default_parent_node()
             if parent_node_token:
@@ -271,54 +373,35 @@ class FeishuPublisher:
     
     def publish_file(self, file_path: str, title: Optional[str] = None,
                      parent_node_token: Optional[str] = None) -> str:
-        """
-        发布 Markdown 文件到飞书
-        
-        Args:
-            file_path: Markdown 文件路径
-            title: 文档标题（默认使用文件名）
-            parent_node_token: 父节点 token
-        
-        Returns:
-            doc_token: 创建的文档 token
-        """
+        """发布 Markdown 文件到飞书"""
         path = Path(file_path)
         if not path.exists():
             raise FileNotFoundError(f"文件不存在: {file_path}")
         
-        # 读取内容
         with open(path, 'r', encoding='utf-8') as f:
             content = f.read()
         
-        # 确定标题
         doc_title = title or path.stem
-        
-        # 创建并写入
         return self.create_doc(doc_title, content, parent_node_token)
 
 
 if __name__ == "__main__":
-    # 测试
     publisher = FeishuPublisher()
-    
-    # 测试创建文档
     test_content = """# 测试文档
 
 这是测试内容。
 
-## 二级标题
+## 表格测试
 
-- 列表项1
-- 列表项2
-
-1. 有序1
-2. 有序2
+| 列1 | 列2 | 列3 |
+| --- | --- | --- |
+| A1 | B1 | C1 |
+| A2 | B2 | C2 |
 
 普通段落。
 """
-    
     try:
-        token = publisher.create_doc("测试文档", test_content)
+        token = publisher.create_doc("测试表格", test_content)
         print(f"创建成功: {token}")
     except Exception as e:
         print(f"错误: {e}")
