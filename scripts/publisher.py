@@ -251,46 +251,40 @@ class FeishuPublisher:
                         table_entries.append((chunk, col_count))
                         data_start = chunk_end
             elif block.type == 'h1':
+                elements = self.parser._parse_inline_elements(block.content)
                 children.append({
                     "block_type": 3,
-                    "heading1": {
-                        "elements": [{"text_run": {"content": block.content}}]
-                    }
+                    "heading1": {"elements": elements}
                 })
             elif block.type == 'h2':
+                elements = self.parser._parse_inline_elements(block.content)
                 children.append({
                     "block_type": 4,
-                    "heading2": {
-                        "elements": [{"text_run": {"content": block.content}}]
-                    }
+                    "heading2": {"elements": elements}
                 })
             elif block.type == 'h3':
+                elements = self.parser._parse_inline_elements(block.content)
                 children.append({
                     "block_type": 5,
-                    "heading3": {
-                        "elements": [{"text_run": {"content": block.content}}]
-                    }
+                    "heading3": {"elements": elements}
                 })
             elif block.type == 'bullet':
+                elements = self.parser._parse_inline_elements(block.content)
                 children.append({
                     "block_type": 12,
-                    "bullet": {
-                        "elements": [{"text_run": {"content": block.content}}]
-                    }
+                    "bullet": {"elements": elements}
                 })
             elif block.type == 'ordered':
+                elements = self.parser._parse_inline_elements(block.content)
                 children.append({
                     "block_type": 13,
-                    "ordered": {
-                        "elements": [{"text_run": {"content": block.content}}]
-                    }
+                    "ordered": {"elements": elements}
                 })
             else:
+                elements = self.parser._parse_inline_elements(block.content)
                 children.append({
                     "block_type": 2,
-                    "text": {
-                        "elements": [{"text_run": {"content": block.content}}]
-                    }
+                    "text": {"elements": elements}
                 })
         
         return children, table_entries
@@ -323,14 +317,10 @@ class FeishuPublisher:
                         continue
                     
                     text_block_id = cell_children[0]
+                    cell_elements = self.parser._parse_inline_elements(cell_content)
                     update_data = {
                         "update_text_elements": {
-                            "elements": [{
-                                "text_run": {
-                                    "content": cell_content,
-                                    "text_element_style": {}
-                                }
-                            }]
+                            "elements": cell_elements
                         }
                     }
                     self._request("PATCH",

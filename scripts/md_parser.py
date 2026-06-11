@@ -231,26 +231,85 @@ class MarkdownParser:
         return i
     
     def _process_inline(self, text: str) -> str:
-        """处理行内格式"""
-        # 粗体 **text** → 保留
-        text = re.sub(r'\*\*(.+?)\*\*', r'\1', text)
-        # 斜体 *text* → 保留
-        text = re.sub(r'\*(.+?)\*', r'\1', text)
+        """处理行内格式 — 保留 ** ** 标记以供后续渲染"""
+        # 先保护 **粗体**，替换为占位符
+        bold_placeholders = {}
+        def _protect_bold(m):
+            ph = f'\x00BOLD_{len(bold_placeholders)}\x00'
+            bold_placeholders[ph] = m.group(0)
+            return ph
+        text = re.sub(r'\*\*(.+?)\*\*', _protect_bold, text)
+        # 斜体 *text* → 保留（非粗体标记，已被占位符保护）
+        text = re.sub(r'\*(.+?)\*', r'_\1_', text)
         # 行内代码 `code` → 保留
         text = re.sub(r'`(.+?)`', r'\1', text)
         # 链接 [text](url) → 保留 text
         text = re.sub(r'\[(.+?)\]\((.+?)\)', r'\1 (\2)', text)
+        # 恢复粗体占位符
+        for ph, original in bold_placeholders.items():
+            text = text.replace(ph, original)
         return text
     
+    @staticmethod
+    def _parse_inline_elements(text: str) -> list:
+        """将文本解析为飞书 text_element 列表，支持 **粗体**"""
+        elements = []
+        # 按 **bold** 和普通文本分段
+        parts = re.split(r'(\*\*[^\*]+\*\*)', text)
+        for part in parts:
+            if not part:
+                continue
+            bold_match = re.match(r'^\*\*(.+)\*\*$', part)
+            if bold_match:
+                elements.append({
+                    "text_run": {
+                        "content": bold_match.group(1),
+                        "text_element_style": {"bold": True}
+                    }
+                })
+            else:
+                elements.append({"text_run": {"content": part}})
+        return elements if elements else [{"text_run": {"content": ""}}]
+    
+    def _build_text_block(self, block_type: str, content: str) -> dict:
+        """构建带 inline 格式的 block"""
+        feishu_type = self.BLOCK_TYPES.get(block_type, 2)
+        elements = self._parse_inline_elements(content)
+        
+        if block_type in ('h1', 'h2', 'h3'):
+            return {
+                "block_type": feishu_type,
+                f"heading{self.BLOCK_LEVELS.get(block_type, 1)}": {
+                    "elements": elements
+                }
+            }
+        elif block_type in ('bullet', 'ordered'):
+            return {
+                "block_type": feishu_type,
+                f"{block_type}": {
+                    "elements": elements
+                }
+            }
+        else:
+            return {
+                "block_type": feishu_type,
+                "text": {
+                    "elements": elements
+                }
+            }
+    
+    # 标题等级映射
+    BLOCK_LEVELS = {
+        'h1': 1, 'h2': 2, 'h3': 3,
+    }
+    
     def to_feishu_blocks(self, blocks: Optional[List[Block]] = None) -> List[dict]:
-        """转换为飞书 API block 格式"""
+        """转换为飞书 API block 格式，支持 inline 粗体、层级"""
         if blocks is None:
             blocks = self.blocks
         
         result = []
         for block in blocks:
-            feishu_type = self.BLOCK_TYPES.get(block.type, 2)
-            
             if block.type == 'table':
                 try:
                     rows = json.loads(block.content)
@@ -261,13 +320,11 @@ class MarkdownParser:
                     col_count = max(len(r) for r in rows) if rows else 1
                     row_count = len(rows)
                     
-                    # 构建 cells 数组
                     cells = []
                     for row in rows:
                         row_cells = []
                         for cell in row:
-                            row_cells.append([{"text_run": {"content": cell}}])
-                        # 填充不足列
+                            row_cells.append(self._parse_inline_elements(cell))
                         while len(row_cells) < col_count:
                             row_cells.append([{"text_run": {"content": ""}}])
                         cells.append(row_cells)
@@ -283,27 +340,8 @@ class MarkdownParser:
                             "cells": cells
                         }
                     })
-            elif block.type in ('h1', 'h2', 'h3'):
-                result.append({
-                    "block_type": feishu_type,
-                    f"heading{block.level}": {
-                        "elements": [{"text_run": {"content": block.content}}]
-                    }
-                })
-            elif block.type in ('bullet', 'ordered'):
-                result.append({
-                    "block_type": feishu_type,
-                    f"{block.type}": {
-                        "elements": [{"text_run": {"content": block.content}}]
-                    }
-                })
             else:
-                result.append({
-                    "block_type": feishu_type,
-                    "text": {
-                        "elements": [{"text_run": {"content": block.content}}]
-                    }
-                })
+                result.append(self._build_text_block(block.type, block.content))
         
         return result
 
