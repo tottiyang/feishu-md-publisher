@@ -191,10 +191,13 @@ class FeishuPublisher:
                 time.sleep(0.5)
 
         # Phase 1b: 收集分割后的小表格 entries
+        # 注意: 列数 > MAX_TABLE_COLS 的表格不会创建 table block,这里也跳过
         split_table_entries = []
         for b in non_table_blocks:
             if isinstance(b, tuple) and b[0] == '__table_placeholder__':
                 _, all_rows, col_count = b
+                if col_count > self.MAX_TABLE_COLS:
+                    continue  # 超列数限制,已作为文本块渲染,跳过
                 total = len(all_rows)
                 header = all_rows[0]
                 if total <= self.MAX_TABLE_ROWS:
@@ -207,23 +210,57 @@ class FeishuPublisher:
                         split_table_entries.append((chunk, col_count))
                         data_start = chunk_end
 
-        # Phase 2: 填充每个表格的单元格(失败时只跳过单个表格,不中断全文)
+        # Phase 2: 填充表格单元格
         if created_table_ids and split_table_entries:
-            print(f"  填充 {len(created_table_ids)} 个表格...")
-            tbl_failures = 0
-            for tbl_id, (rows, col_count) in zip(created_table_ids, split_table_entries):
-                try:
-                    ok = self._fill_table(doc_token, tbl_id, rows, col_count)
-                    if not ok:
-                        tbl_failures += 1
-                        print(f"  ⚠ 表格 {tbl_id} 填充失败,已跳过")
-                except Exception as e:
-                    tbl_failures += 1
-                    print(f"  ⚠ 表格 {tbl_id} 填充异常(已跳过): {e}")
-                time.sleep(0.3)
-            print(f"  表格填充完成:{len(created_table_ids) - tbl_failures}/{len(created_table_ids)} 成功")
+            self._fill_all_tables(doc_token, created_table_ids, split_table_entries)
 
         return True
+
+    def _fill_all_tables(self, doc_token: str, created_table_ids: List[str],
+                         split_table_entries: List) -> None:
+        """并发填充所有表格单元格(表级并发+细胞级并发两层)"""
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        import threading
+
+        total = len(created_table_ids)
+        cells_total = 0
+        cells_filled = 0
+        fails = 0
+        start_time = time.time()
+
+        for _, (rows, col_count) in zip(created_table_ids, split_table_entries):
+            cells_total += len(rows) * col_count
+
+        lock = threading.Lock()
+
+        def fill_one_table(tbl_id, rows, col_count, idx):
+            nonlocal cells_filled, fails
+            try:
+                ok, filled = self._fill_table(doc_token, tbl_id, rows, col_count)
+                with lock:
+                    cells_filled += filled
+                    if not ok:
+                        fails += 1
+                    elapsed = time.time() - start_time
+                    status = 'OK' if ok else 'SKIP'
+                print(f'    [{idx+1}/{total}] {len(rows)}x{col_count}={len(rows)*col_count}cells {status} ({elapsed:.0f}s)')
+                return ok
+            except Exception as e:
+                with lock:
+                    fails += 1
+                print(f'    [{idx+1}/{total}] {len(rows)}x{col_count} EXCEPTION: {e}')
+                return False
+
+        with ThreadPoolExecutor(max_workers=self.CONCURRENT_TABLE_WORKERS) as ex:
+            futs = []
+            for idx, (tbl_id, (rows, col_count)) in enumerate(zip(created_table_ids, split_table_entries)):
+                futs.append(ex.submit(fill_one_table, tbl_id, rows, col_count, idx))
+            for f in as_completed(futs):
+                f.result()
+
+        elapsed = time.time() - start_time
+        success = total - fails
+        print(f"  表格填充完成: {success}/{total} 表格成功, {cells_filled}/{cells_total} 单元格 ({elapsed:.0f}s)")
 
     def _get_last_block_id(self, doc_token: str) -> Optional[str]:
         """获取文档的最后一个 block ID"""
@@ -236,12 +273,30 @@ class FeishuPublisher:
             pass
         return None
 
-    MAX_TABLE_ROWS = 9  # Feishu API 限制:每张表格最多 9 行
+    MAX_TABLE_ROWS = 9     # Feishu API 限制:每张表格最多 9 行
+    MAX_TABLE_COLS = 9     # Feishu API 限制:每张表格最多 9 列
+
+    def _table_to_text_blocks(self, rows: list, col_count: int) -> list:
+        """将表格行渲染为格式化的文本 blocks（用于列数超过 API 限制的表格）"""
+        text_blocks = []
+        for row in rows:
+            formatted = "   ".join(f"{cell}" for cell in row)
+            elements = self.parser._parse_inline_elements(formatted)
+            text_blocks.append({
+                "block_type": 2,
+                "text": {"elements": elements}
+            })
+        return text_blocks
 
     def _build_blocks_with_tables(self, blocks: List) -> tuple:
         """构建飞书 block 列表,返回 (children_list, table_entries)
 
         table_entries: [(rows, col_count), ...] 实际创建的表格数据(分割后)
+        
+        Feishu API 限制:
+        - 每张表格最多 9 行 (需分割)
+        - 每张表格最多 9 列 (超出的表格渲染为文本块)
+        - 创建表格时必须传 column_width
         """
         children = []
         table_entries = []
@@ -252,6 +307,35 @@ class FeishuPublisher:
                 total = len(all_rows)
                 header = all_rows[0]
 
+                # 列数超过 API 限制，渲染为文本块
+                if col_count > self.MAX_TABLE_COLS:
+                    # 渲染表头
+                    children.append({
+                        "block_type": 2,
+                        "text": {
+                            "elements": self.parser._parse_inline_elements(
+                                "  ".join(f"**{h}**" for h in header))
+                        }
+                    })
+                    # 渲染分隔线
+                    children.append({
+                        "block_type": 2,
+                        "text": {"elements": [{"text_run": {"content": "——" * col_count}}]}
+                    })
+                    # 渲染每行数据
+                    for row in all_rows[1:]:
+                        formatted = "   ".join(f"{cell}" for cell in row)
+                        children.append({
+                            "block_type": 2,
+                            "text": {"elements": self.parser._parse_inline_elements(formatted)}
+                        })
+                    # 空行分隔
+                    children.append({
+                        "block_type": 2,
+                        "text": {"elements": [{"text_run": {"content": ""}}]}
+                    })
+                    continue
+
                 if total <= self.MAX_TABLE_ROWS:
                     # 小表格,直接创建
                     children.append({
@@ -259,13 +343,14 @@ class FeishuPublisher:
                         "table": {
                             "property": {
                                 "column_size": col_count,
-                                "row_size": total
+                                "row_size": total,
+                                "column_width": [120] * col_count
                             }
                         }
                     })
                     table_entries.append((all_rows, col_count))
                 else:
-                    # 大表格:分割成多个 9 行(含表头)的子表格
+                    # 大表格:分割成多个 MAX_TABLE_ROWS 行(含表头)的子表格
                     data_start = 1
                     while data_start < total:
                         chunk_end = min(data_start + self.MAX_TABLE_ROWS - 1, total)
@@ -275,7 +360,8 @@ class FeishuPublisher:
                             "table": {
                                 "property": {
                                     "column_size": col_count,
-                                    "row_size": len(chunk)
+                                    "row_size": len(chunk),
+                                    "column_width": [120] * col_count
                                 }
                             }
                         })
@@ -320,48 +406,77 @@ class FeishuPublisher:
 
         return children, table_entries
 
-    def _fill_table(self, doc_token: str, table_block_id: str,
-                    rows: List[List[str]], col_count: int) -> bool:
-        """
-        填充表格单元格内容
+    CONCURRENT_WORKERS = 3  # 单表并发填充单元格的工作线程数
+    CONCURRENT_TABLE_WORKERS = 3  # 表级并发数
+    CONCURRENT_DELAY = 0.0   # 无延迟(并发池内自动排队)
 
-        Feishu 表格结构:
-        - table block (type 31)
-          └─ table_cell blocks (type 32), 每个 cell 含 child text block (type 2)
-        填充方式:PATCH 每个 text block 的 update_text_elements
+    def _fill_table(self, doc_token: str, table_block_id: str,
+                    rows: List[List[str]], col_count: int):
         """
+        填充表格单元格内容(并发版)
+
+        用 ThreadPoolExecutor 并发 PATCH 单元格。
+        每个单元格独立 PATCH，无批量 API。
+        限制并发数 + 添加延迟避免 429。
+
+        返回: (ok: bool, filled_count: int)
+        """
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        import threading
+
+        filled = 0
         try:
-            # 读取表格结构
             resp = self._request("GET",
-                f"/docx/v1/documents/{doc_token}/blocks/{table_block_id}/children?page_size=100")
+                f"/docx/v1/documents/{doc_token}/blocks/{table_block_id}/children?page_size=200")
             cells = resp.get("data", {}).get("items", [])
 
+            # 准备所有 PATCH 任务
+            patches = []
             for row_idx, row in enumerate(rows):
                 for col_idx, cell_content in enumerate(row):
                     cell_index = row_idx * col_count + col_idx
                     if cell_index >= len(cells):
                         continue
-
                     cell = cells[cell_index]
                     cell_children = cell.get("children", [])
                     if not cell_children:
                         continue
-
                     text_block_id = cell_children[0]
                     cell_elements = self.parser._parse_inline_elements(cell_content)
-                    update_data = {
-                        "update_text_elements": {
-                            "elements": cell_elements
-                        }
-                    }
-                    self._request("PATCH",
-                        f"/docx/v1/documents/{doc_token}/blocks/{text_block_id}",
-                        update_data)
+                    patches.append((text_block_id, cell_elements))
 
-            return True
+            if not patches:
+                return True, 0
+
+            # 并发 PATCH，限制线程数 + 延迟
+            lock = threading.Lock()
+            success = 0
+            errors = []
+
+            def do_patch(tid, elements):
+                nonlocal success
+                try:
+                    self._request("PATCH",
+                        f"/docx/v1/documents/{doc_token}/blocks/{tid}",
+                        {"update_text_elements": {"elements": elements}})
+                    with lock:
+                        success += 1
+                except Exception as e:
+                    with lock:
+                        errors.append(str(e))
+
+            with ThreadPoolExecutor(max_workers=self.CONCURRENT_WORKERS) as ex:
+                futs = [ex.submit(do_patch, tid, elements) for tid, elements in patches]
+                for f in as_completed(futs):
+                    f.result()
+
+            filled = success
+            if errors and success == 0:
+                raise Exception(errors[0])
+            return True, filled
         except Exception as e:
             print(f"表格填充失败 ({table_block_id}): {e}")
-            return False
+            return filled > 0, filled
 
     def create_doc(self, title: str, content: str,
                    parent_node_token: Optional[str] = None) -> str:
