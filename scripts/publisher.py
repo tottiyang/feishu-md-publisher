@@ -406,18 +406,22 @@ class FeishuPublisher:
 
         return children, table_entries
 
-    CONCURRENT_WORKERS = 3  # 单表并发填充单元格的工作线程数
-    CONCURRENT_TABLE_WORKERS = 3  # 表级并发数
+    CONCURRENT_WORKERS = 2  # 单表并发填充单元格的工作线程数(3→2,降低并发减少429限流导致的漏写)
+    CONCURRENT_TABLE_WORKERS = 2  # 表级并发数(3→2)
     CONCURRENT_DELAY = 0.0   # 无延迟(并发池内自动排队)
 
     def _fill_table(self, doc_token: str, table_block_id: str,
                     rows: List[List[str]], col_count: int):
         """
-        填充表格单元格内容(并发版)
+        填充表格单元格内容(并发版 + 验证补漏)
 
         用 ThreadPoolExecutor 并发 PATCH 单元格。
         每个单元格独立 PATCH，无批量 API。
         限制并发数 + 添加延迟避免 429。
+
+        Phase 1: 并发 PATCH 所有单元格
+        Phase 2: GET 回读每个单元格文本,找出仍为空的单元格
+        Phase 3: 串行重试空单元格(最多3轮),直到全部填满或重试耗尽
 
         返回: (ok: bool, filled_count: int)
         """
@@ -430,49 +434,102 @@ class FeishuPublisher:
                 f"/docx/v1/documents/{doc_token}/blocks/{table_block_id}/children?page_size=200")
             cells = resp.get("data", {}).get("items", [])
 
+            # 建立 cell 索引 -> (cell_block_id, text_block_id) 映射
+            # 注意: 合并单元格会导致 cells 数量 < rows*col_count,需按行优先对齐
+            cell_infos = []  # [(cell_block_id, text_block_id), ...] 按行优先顺序
+            for cell in cells:
+                cell_children = cell.get("children", [])
+                if cell_children:
+                    cell_infos.append((cell.get("block_id"), cell_children[0]))
+
+            def patch_cell(text_block_id: str, elements: list) -> bool:
+                """PATCH 单个单元格,成功返回 True"""
+                try:
+                    self._request("PATCH",
+                        f"/docx/v1/documents/{doc_token}/blocks/{text_block_id}",
+                        {"update_text_elements": {"elements": elements}})
+                    return True
+                except Exception:
+                    return False
+
+            def get_cell_text(cell_block_id: str) -> str:
+                """读取单元格当前文本内容"""
+                try:
+                    r = self._request("GET",
+                        f"/docx/v1/documents/{doc_token}/blocks/{cell_block_id}/children?page_size=10")
+                    items = r.get("data", {}).get("items", [])
+                    if not items:
+                        return ""
+                    # 收集第一个子块(text)的所有元素文本
+                    first = items[0]
+                    texts = []
+                    for elem in first.get("text", {}).get("elements", []):
+                        tr = elem.get("text_run", {})
+                        if tr.get("content"):
+                            texts.append(tr["content"])
+                    return "".join(texts)
+                except Exception:
+                    return ""
+
             # 准备所有 PATCH 任务
-            patches = []
+            patches = []  # [(cell_block_id, text_block_id, cell_content), ...]
             for row_idx, row in enumerate(rows):
                 for col_idx, cell_content in enumerate(row):
                     cell_index = row_idx * col_count + col_idx
-                    if cell_index >= len(cells):
+                    if cell_index >= len(cell_infos):
                         continue
-                    cell = cells[cell_index]
-                    cell_children = cell.get("children", [])
-                    if not cell_children:
-                        continue
-                    text_block_id = cell_children[0]
+                    cell_block_id, text_block_id = cell_infos[cell_index]
                     cell_elements = self.parser._parse_inline_elements(cell_content)
-                    patches.append((text_block_id, cell_elements))
+                    patches.append((cell_block_id, text_block_id, cell_elements))
 
             if not patches:
                 return True, 0
 
-            # 并发 PATCH，限制线程数 + 延迟
+            # Phase 1: 并发 PATCH
             lock = threading.Lock()
             success = 0
-            errors = []
 
-            def do_patch(tid, elements):
+            def do_patch(patch):
                 nonlocal success
-                try:
-                    self._request("PATCH",
-                        f"/docx/v1/documents/{doc_token}/blocks/{tid}",
-                        {"update_text_elements": {"elements": elements}})
+                cell_block_id, text_block_id, elements = patch
+                if patch_cell(text_block_id, elements):
                     with lock:
                         success += 1
-                except Exception as e:
-                    with lock:
-                        errors.append(str(e))
 
             with ThreadPoolExecutor(max_workers=self.CONCURRENT_WORKERS) as ex:
-                futs = [ex.submit(do_patch, tid, elements) for tid, elements in patches]
+                futs = [ex.submit(do_patch, p) for p in patches]
                 for f in as_completed(futs):
                     f.result()
 
             filled = success
-            if errors and success == 0:
-                raise Exception(errors[0])
+
+            # Phase 2: 验证——找出仍为空的单元格
+            empty_patches = []
+            for cell_block_id, text_block_id, elements in patches:
+                if get_cell_text(cell_block_id).strip() == "":
+                    empty_patches.append((cell_block_id, text_block_id, elements))
+
+            # Phase 3: 串行补漏(最多3轮)
+            retry_rounds = 3
+            round_num = 0
+            while empty_patches and round_num < retry_rounds:
+                round_num += 1
+                still_empty = []
+                for cell_block_id, text_block_id, elements in empty_patches:
+                    if patch_cell(text_block_id, elements):
+                        # 验证
+                        if get_cell_text(cell_block_id).strip() != "":
+                            filled += 1
+                        else:
+                            still_empty.append((cell_block_id, text_block_id, elements))
+                    else:
+                        still_empty.append((cell_block_id, text_block_id, elements))
+                    time.sleep(0.1)  # 串行小延迟避免限流
+                empty_patches = still_empty
+
+            if empty_patches:
+                print(f"  警告: 表格仍有 {len(empty_patches)} 个单元格填充失败")
+
             return True, filled
         except Exception as e:
             print(f"表格填充失败 ({table_block_id}): {e}")
