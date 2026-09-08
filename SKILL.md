@@ -23,7 +23,7 @@ metadata:
 
 ## 配置要求
 
-**必须预先配置**（已存在于 `~/.qclaw/skills-config/feishu/`）：
+**必须预先配置**（已存在于 `/Users/totti/script/cron/feishu/`）：
 
 ```json
 // config.json
@@ -37,7 +37,7 @@ metadata:
     "open_id": "YOUR_OPEN_ID"
   },
   "tokens": {
-    "user_token_file": "~/.qclaw/skills-config/feishu/tokens/user_token.json"
+    "user_token_file": "/Users/totti/script/cron/feishu/tokens/user_token.json"
   }
 }
 ```
