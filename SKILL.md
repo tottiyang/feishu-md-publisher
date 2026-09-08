@@ -65,7 +65,7 @@ metadata:
 ### 命令行
 
 ```bash
-cd ~/.qclaw/skills/feishu-md-publisher
+cd /Users/totti/Totti_Skill/feishu-md-publisher
 
 # 创建新文档（使用默认目录）
 python3 publish.py --title "文档标题" --file /path/to/content.md
