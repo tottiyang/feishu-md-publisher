@@ -5,8 +5,7 @@ import json
 import os
 from pathlib import Path
 
-# 配置路径
-CONFIG_DIR = Path.home() / ".qclaw" / "skills-config" / "feishu"
+CONFIG_DIR = Path("/Users/totti/script/cron/feishu")
 CONFIG_FILE = CONFIG_DIR / "config.json"
 TOKEN_FILE = CONFIG_DIR / "tokens" / "user_token.json"
 
