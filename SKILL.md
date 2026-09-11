@@ -166,6 +166,45 @@ feishu-md-publisher/
 | 429 | 限流 | 等待 1s 后重试 |
 | 5xx | 服务端错误 | 重试 3 次后报错 |
 
+## 文档存活探测（写前必做）
+
+已发布的 docx **可能被删除或移入回收站**。写入前/复核前必须先探测目标文档是否仍存活，
+否则会把「交付物已丢失」误判成「重复触发，无需动作」。
+
+```bash
+# 唯一可靠的判活方式：docx documents 接口
+GET https://open.feishu.cn/open-apis/docx/v1/documents/{doc_token}
+Authorization: Bearer {user_access_token}
+
+# code=0            → 存活
+# HTTP 400 code=1770003 msg="resource deleted" → 已删除（在回收站）
+```
+
+**判活时的三个坑**：
+
+| 手段 | 是否可用于判活 | 原因 |
+|------|--------------|------|
+| `docx/v1/documents/{token}` | ✅ 唯一可靠 | 直接反映文档状态 |
+| `drive/v1/metas/batch_query` | ❌ | 元数据索引**滞后**，已删除的文档仍会返回标题/url |
+| `suite/docs-api/search/object` | ❌ | **不索引用户自有文档**（搜得到的往往是公共模板） |
+| `drive/v1/files?folder_token=...` | ⚠️ 辅助 | 只能证明「不在该目录」，不能证明已删除（可能被移走） |
+
+**处置分支**：
+- `code=0` 且 blocks ≥ 10 → 文档正常，按需追加或不动。
+- `code=1770003 resource deleted` → **交付物缺失，必须重新发布**（不是「重复触发跳过」）。
+
+## 发布后验证（必跑）
+
+```bash
+# 1) block 总数与类型分布，必须 >= 10
+GET /open-apis/docx/v1/documents/{token}/blocks?page_size=500
+# 2) 纯文本全文，用于合规与内容完整性检查
+GET /open-apis/docx/v1/documents/{token}/raw_content
+```
+
+核验三件套：`blocks >= 10` + 业务合规词命中数为 0 + 关键实体/名单逐名命中。
+**换了新 doc_token 后必须重跑核验，老文档的核验结论不可平移。**
+
 ## 最佳实践
 
 1. **Token 管理**：使用 refresh_token.sh 定期刷新
@@ -173,6 +212,9 @@ feishu-md-publisher/
 3. **层级规范**：文档内只使用 H2/H3，H1 作为文档标题
 4. **图片处理**：本地图片自动上传到飞书云文档
 5. **链接处理**：相对路径转换为绝对路径
+6. **写前 rm 临时文件**：`rm -f /tmp/xxx.md` 后再写，避免残留旧文件导致工具报 `File has not been read yet`
+7. **修补用 append**：内容有缺陷时用 `--append --doc-token` 追加，不新建文档、不改原 doc_token
+8. **写前先判活**：见上「文档存活探测」，已删除的文档要重新发布而非跳过
 
 ## 依赖
 
