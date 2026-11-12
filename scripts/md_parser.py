@@ -121,7 +121,9 @@ class MarkdownParser:
     def _parse_list(self, line: str, list_type: str):
         """解析列表项"""
         # 提取缩进级别和内容
-        match = re.match(r'^(\s*)[-\*+\d.]\s+(.+)$', line)
+        # 修复 2026-09-10: 原正则 [\-\*+\d.] 是字符集，无法匹配 "1." 这类有序列表序号，
+        # 导致 `1. xxx` 被静默丢弃。改为显式分支：-/*/+ 或 数字.
+        match = re.match(r'^(\s*)(?:[-*+]|\d+\.)\s+(.+)$', line)
         if match:
             indent = len(match.group(1))
             content = match.group(2).strip()
